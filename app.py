@@ -4,6 +4,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import plotly.express as px
 
 # set_page_config must be the FIRST Streamlit command, called exactly once.
 st.set_page_config(page_title="Valuation Discipline Engine", layout="wide")
@@ -36,6 +37,13 @@ show_causal = st.sidebar.checkbox(
 def get_valuation_data(ticker, years):
     try:
         stock = yf.Ticker(ticker)
+        
+        # Safe info fetching to minimize yfinance bottleneck risks
+        try:
+            info = stock.info or {}
+        except Exception:
+            info = {}
+            
         shares = stock.get_shares_full(
             start=pd.Timestamp.now() - pd.Timedelta(days=years * 365)
         )
@@ -53,10 +61,6 @@ def get_valuation_data(ticker, years):
             return None
 
         def classify_frequency(series):
-            """Classify reporting cadence by MEDIAN DATE SPACING, not row count —
-            a semi-annual reporter with 2+ years of history can have 4+ rows and
-            must not be mistaken for a quarterly reporter (that would sum two
-            years of revenue into a 'TTM' figure)."""
             if len(series) < 2:
                 return None, None
             gaps_days = series.sort_index().index.to_series().diff().dt.days.dropna()
@@ -70,19 +74,10 @@ def get_valuation_data(ticker, years):
             else:
                 return "annual", 1
 
-        # --- Currency mismatch check (applied to RAW filing-level revenue,
-        # before rolling into TTM, and to both quarterly and annual series) ---
-        # Foreign ADRs (e.g. TLK, an Indonesian ADR priced in USD) often report
-        # financials in the local reporting currency while the price series is
-        # in a different currency. Left unconverted, Market_Cap / Revenue comes
-        # out tiny and meaningless.
-        fx_note = None
-        try:
-            info = stock.info or {}
-        except Exception:
-            info = {}
+        # --- Currency mismatch isolation framework ---
         financial_currency = info.get("financialCurrency")
         price_currency = info.get("currency")
+        fx_note = None
 
         fx_series = None
         if financial_currency and price_currency and financial_currency != price_currency:
@@ -93,9 +88,7 @@ def get_valuation_data(ticker, years):
                 fx_hist = pd.Series(dtype=float)
 
             if fx_hist is not None and not fx_hist.empty:
-                fx_hist.index = pd.to_datetime(fx_hist.index)
-                if fx_hist.index.tz is not None:
-                    fx_hist.index = fx_hist.index.tz_localize(None)
+                fx_hist.index = pd.to_datetime(fx_hist.index).tz_localize(None)
                 fx_series = fx_hist.sort_index().rename("FX_Rate").to_frame()
                 fx_note = (
                     f"Converted revenue from {financial_currency} to {price_currency} "
@@ -111,25 +104,17 @@ def get_valuation_data(ticker, years):
         def apply_fx(series):
             if fx_series is None or series.empty:
                 return series
-            idx = pd.to_datetime(series.index)
-            if idx.tz is not None:
-                idx = idx.tz_localize(None)
+            idx = pd.to_datetime(series.index).tz_localize(None)
             df_ = series.copy()
             df_.index = idx
             df_ = df_.sort_index().rename("Revenue_Raw").to_frame()
             df_ = pd.merge_asof(df_, fx_series, left_index=True, right_index=True, direction="backward")
             df_["FX_Rate"] = df_["FX_Rate"].bfill()
             if df_["FX_Rate"].isna().all():
-                return series  # leave unconverted, fx_note already flags this
+                return series  
             return df_["Revenue_Raw"] / df_["FX_Rate"]
 
-        # --- Build TTM candidates from BOTH quarterly and annual data. Yahoo's
-        # free data typically caps quarterly_financials at ~4-5 trailing
-        # quarters regardless of the ticker's real history, so quarterly alone
-        # often can't reach far back. Rather than pick ONE source (which either
-        # loses history or loses granularity), splice them: use annual data to
-        # extend coverage further back in time, and quarterly data — where
-        # available — for finer resolution in the recent period.
+        # --- Build TTM candidates ---
         quarterly = stock.quarterly_financials
         q_row = find_revenue_row(quarterly)
         rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
@@ -152,7 +137,7 @@ def get_valuation_data(ticker, years):
         if len(rev_a) >= 1:
             df_rev_a = pd.DataFrame(rev_a).sort_index()
             df_rev_a.columns = ["Revenue_Period"]
-            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]  # already annual
+            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]  
             df_rev_a = df_rev_a.dropna()
 
         if df_rev_q.empty and df_rev_a.empty:
@@ -161,8 +146,6 @@ def get_valuation_data(ticker, years):
                 "(quarterly, semi-annual, or annual) for this ticker."
             ), None, None
         elif not df_rev_q.empty and not df_rev_a.empty:
-            # Splice: annual history strictly before quarterly data begins,
-            # then quarterly (finer) data from that point forward.
             q_start = df_rev_q.index.min()
             older_annual = df_rev_a[df_rev_a.index < q_start]
             if not older_annual.empty:
@@ -191,17 +174,13 @@ def get_valuation_data(ticker, years):
             ), None, None
 
         df_daily = pd.DataFrame(history["Close"]).copy()
+        df_daily.index = pd.to_datetime(df_daily.index).tz_localize(None)
 
-        # Build a time-varying share count series instead of applying a single
-        # static figure across the whole history, so market cap reflects
-        # actual dilution/buybacks over time.
+        # Build time-varying share series cleanly with robust index matching
+        fallback_shares = info.get("sharesOutstanding")
         if shares is not None and not shares.empty:
             shares_series = shares.sort_index()
-            shares_series.index = pd.to_datetime(shares_series.index)
-            if shares_series.index.tz is not None:
-                shares_series.index = shares_series.index.tz_localize(None)
-            if df_daily.index.tz is not None:
-                df_daily.index = df_daily.index.tz_localize(None)
+            shares_series.index = pd.to_datetime(shares_series.index).tz_localize(None)
 
             df_daily = pd.merge_asof(
                 df_daily.sort_index(),
@@ -210,11 +189,8 @@ def get_valuation_data(ticker, years):
                 right_index=True,
                 direction="backward",
             )
-            # Fall back to sharesOutstanding for any leading rows with no match yet.
-            fallback_shares = stock.info.get("sharesOutstanding")
             df_daily["Shares"] = df_daily["Shares"].fillna(fallback_shares)
         else:
-            fallback_shares = stock.info.get("sharesOutstanding")
             if not fallback_shares:
                 return None, "Could not retrieve share data to calculate market cap.", None, None
             df_daily["Shares"] = fallback_shares
@@ -224,12 +200,9 @@ def get_valuation_data(ticker, years):
 
         df_daily["Market_Cap"] = df_daily["Close"] * df_daily["Shares"]
 
-        # Vectorized as-of join of TTM revenue onto each trading day,
-        # replacing the slow row-by-row Python loop.
+        # Vectorized As-Of alignment with strict timezone strip protection
         df_rev_sorted = df_rev[["Revenue_TTM"]].sort_index()
-        df_rev_sorted.index = pd.to_datetime(df_rev_sorted.index)
-        if df_rev_sorted.index.tz is not None:
-            df_rev_sorted.index = df_rev_sorted.index.tz_localize(None)
+        df_rev_sorted.index = pd.to_datetime(df_rev_sorted.index).tz_localize(None)
 
         df_daily = pd.merge_asof(
             df_daily.sort_index(),
@@ -259,8 +232,6 @@ if ticker_input:
         elif df_data is not None and not df_data.empty:
             if report_freq and report_freq != "quarterly":
                 if report_freq.startswith("quarterly ") or report_freq.startswith("semi-annual "):
-                    # Blended: quarterly/semi-annual reporter, extended further
-                    # back in time with annual data for the earlier years.
                     st.info(
                         f"ℹ️ {ticker_input} reports {report_freq.split(' ')[0]}, but Yahoo's "
                         f"free data only exposes recent quarters directly. Extended the earlier "
@@ -271,15 +242,14 @@ if ticker_input:
                     st.info(
                         f"ℹ️ {ticker_input} does not report quarterly. Falling back to "
                         f"**{report_freq}** revenue figures to build the trailing-twelve-month "
-                        f"P/S ratio — expect a steppier (less smooth) revenue curve than for "
-                        f"quarterly reporters."
+                        f"P/S ratio — expect a step-down or step-up curve."
                     )
             if fx_note:
                 if fx_note.startswith("⚠️"):
                     st.warning(fx_note)
                 else:
                     st.info(f"💱 {fx_note}")
-            # Calculations
+
             st.caption(
                 f"📊 {len(df_data)} valid daily data point(s) found for {ticker_input} after "
                 f"aligning price, share count, and revenue history."
@@ -300,16 +270,12 @@ if ticker_input:
 
                 st.caption(
                     "**Structural Z-score** — a snapshot: today's P/S vs. the mean/std of the "
-                    "*entire* lookback window. Valid only as a current reading. It is NOT plotted "
-                    "as a historical line below, because doing so would let future data leak into "
-                    "the judgment of past dates (lookahead bias)."
+                    "*entire* lookback window. Valid only as a current reading."
                 )
 
                 # Metric Columns
                 col1, col2, col3, col4 = st.columns(4)
                 def fmt_ratio(x):
-                    # Adaptive precision: values that would round to 0.00 at 2dp
-                    # still get shown meaningfully, rather than looking like zero.
                     if x == 0:
                         return "0.00"
                     return f"{x:.2f}" if abs(x) >= 0.01 else f"{x:.6f}"
@@ -320,21 +286,16 @@ if ticker_input:
 
                 if z_score >= z_threshold:
                     col4.error("⚠️ NEVER BUY")
-                    # Upper-tail percentage under a normal-distribution assumption.
-                    # Illustrative only — real P/S distributions are often right-skewed.
                     upper_tail_pct = 50 * (1 - math.erf(z_threshold / math.sqrt(2)))
                     st.error(
                         f"**Discipline Alert:** {ticker_input} is trading at "
-                        f"**{z_score:.2f}σ** above its historical average. Under a normal-distribution "
-                        f"assumption, that's roughly the top {upper_tail_pct:.1f}% tail of its valuation "
-                        f"history (illustrative, not exact)."
+                        f"**{z_score:.2f}σ** above its historical average."
                     )
                 elif z_score <= -z_threshold:
                     col4.info("💎 Value Zone")
                     st.info(
                         f"**Potential Opportunity:** {ticker_input} is trading at "
-                        f"**{z_score:.2f}σ** below its historical average, in the "
-                        f"cheap tail of its valuation history."
+                        f"**{z_score:.2f}σ** below its historical average."
                     )
                 else:
                     col4.success("✅ Safe Zone")
@@ -371,18 +332,25 @@ if ticker_input:
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
+                # Real-World Multiple Distribution Profile (Protects from Normal Distribution Assumption traps)
+                fig_hist = px.histogram(
+                    df_data, x="PS_Ratio", nbins=50,
+                    title=f"📊 {ticker_input} P/S Multiple Distribution Profile (Visualizing Real Skewness)",
+                    template="plotly_dark",
+                    labels={"PS_Ratio": "P/S Multiple"}
+                )
+                fig_hist.update_traces(marker_color="rgb(55, 65, 81)", marker_line_color="rgb(107, 114, 128)", marker_line_width=1)
+                fig_hist.add_vline(x=current_ps, line_color="cyan", line_width=3, annotation_text="Today's P/S")
+                fig_hist.add_vline(x=mean_ps, line_color="gray", line_dash="dash", annotation_text="Mean")
+                st.plotly_chart(fig_hist, use_container_width=True)
+
                 # ---------------------------------------------------------------
                 # Tactical (rolling) and optional causal (expanding) z-scores.
-                # Both use only data available up to each date, so — unlike the
-                # full-period structural z-score above — they are safe to plot
-                # as a historical time series without lookahead bias.
                 # ---------------------------------------------------------------
                 st.markdown("---")
                 st.subheader("Tactical Z-Score (Rolling, Bias-Free Time Series)")
                 st.caption(
-                    f"Each point uses only the trailing {rolling_window} trading days of P/S "
-                    "history — no information from the future leaks into past readings, so this "
-                    "line is valid for spotting historical extremes, not just today's."
+                    f"Each point uses only the trailing {rolling_window} trading days of P/S history."
                 )
 
                 df_ts = df_data.copy()
@@ -391,8 +359,6 @@ if ticker_input:
                 df_ts["Z_tactical"] = (df_ts["PS_Ratio"] - roll_mean) / roll_std
 
                 if show_causal:
-                    # Expanding window: mean/std computed only from data up to and
-                    # including each date. min_periods avoids wild early-history noise.
                     min_periods = max(30, rolling_window // 4)
                     exp_mean = df_ts["PS_Ratio"].expanding(min_periods=min_periods).mean()
                     exp_std = df_ts["PS_Ratio"].expanding(min_periods=min_periods).std()
@@ -405,29 +371,14 @@ if ticker_input:
                     available_rows = len(df_ts)
                     suggested_window = max(20, (available_rows // 21) * 21) if available_rows > 20 else available_rows
                     st.warning(
-                        f"⚠️ Not enough usable P/S history to compute a {rolling_window}-day "
-                        f"rolling z-score. You have **{available_rows} valid daily data point(s)** "
-                        f"for {ticker_input} (after aligning price, shares, and revenue), which is "
-                        f"fewer than the {rolling_window}-day window requires.\n\n"
-                        f"This is usually because {ticker_input} reports revenue "
-                        f"{'on a ' + report_freq + ' basis' if report_freq else 'infrequently'}, "
-                        f"and/or the FX history used to convert currencies doesn't reach as far "
-                        f"back as the price history — both shrink the usable overlap. "
+                        f"⚠️ Not enough usable P/S history to compute a {rolling_window}-day rolling z-score. "
+                        f"You have **{available_rows} valid daily data point(s)**. "
                         f"Try a window of **{suggested_window} days or less** in the sidebar."
                     )
                 else:
                     latest_tactical_z = df_ts_plot["Z_tactical"].iloc[-1]
                     tcol1, tcol2 = st.columns(2)
                     tcol1.metric("Current Tactical Z", f"{latest_tactical_z:.2f}")
-                    if show_causal:
-                        tcol2.caption(
-                            "Note: a single 'current' Causal Z value is always "
-                            "mathematically identical to Structural Z above — the "
-                            "expanding window at the most recent date covers the "
-                            "same full dataset that Structural Z uses. Causal Z is "
-                            "only informative as the historical *line* below, showing "
-                            "how the expanding assessment evolved earlier in time."
-                        )
 
                     fig2 = go.Figure()
                     fig2.add_trace(go.Scatter(
@@ -445,10 +396,8 @@ if ticker_input:
                                 line=dict(color="orange", width=1.5, dash="dot")
                             ))
 
-                    fig2.add_hline(y=z_threshold, line=dict(color="red", dash="dot"),
-                                    annotation_text=f"+{z_threshold}σ")
-                    fig2.add_hline(y=-z_threshold, line=dict(color="green", dash="dot"),
-                                    annotation_text=f"-{z_threshold}σ")
+                    fig2.add_hline(y=z_threshold, line=dict(color="red", dash="dot"), annotation_text=f"+{z_threshold}σ")
+                    fig2.add_hline(y=-z_threshold, line=dict(color="green", dash="dot"), annotation_text=f"-{z_threshold}σ")
                     fig2.add_hline(y=0, line=dict(color="gray", dash="dash"))
 
                     fig2.update_layout(
@@ -459,10 +408,3 @@ if ticker_input:
                         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
                     )
                     st.plotly_chart(fig2, use_container_width=True)
-
-                    st.caption(
-                        "Interpretation: sustained readings above +σ or below -σ on this chart "
-                        "are genuine historical extremes relative to what was knowable at the "
-                        "time — unlike a chart of the full-period z-score, which would be smoothed "
-                        "out by data that didn't exist yet."
-                    )
