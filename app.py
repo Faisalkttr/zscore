@@ -36,35 +36,76 @@ show_causal = st.sidebar.checkbox(
 def get_valuation_data(ticker, years):
     try:
         stock = yf.Ticker(ticker)
-        financials = stock.quarterly_financials
         shares = stock.get_shares_full(
             start=pd.Timestamp.now() - pd.Timedelta(days=years * 365)
         )
         history = stock.history(period=f"{years}y", interval="1d")
 
-        if financials is None or financials.empty or history.empty:
-            return None, "No historical financial data found for this ticker."
+        if history.empty:
+            return None, "No price history found for this ticker.", None
 
-        # Revenue row label can vary across yfinance versions/tickers.
-        revenue_row = None
-        for candidate in ["Total Revenue", "TotalRevenue", "Revenue"]:
-            if candidate in financials.index:
-                revenue_row = candidate
-                break
-        if revenue_row is None:
-            return None, "Could not locate a revenue line item for this ticker."
+        def find_revenue_row(fin_df):
+            if fin_df is None or fin_df.empty:
+                return None
+            for candidate in ["Total Revenue", "TotalRevenue", "Revenue"]:
+                if candidate in fin_df.index:
+                    return candidate
+            return None
 
-        rev_data = financials.loc[revenue_row].dropna()
-        if rev_data.empty:
-            return None, "Revenue data is empty for this ticker."
+        def classify_frequency(series):
+            """Classify reporting cadence by MEDIAN DATE SPACING, not row count —
+            a semi-annual reporter with 2+ years of history can have 4+ rows and
+            must not be mistaken for a quarterly reporter (that would sum two
+            years of revenue into a 'TTM' figure)."""
+            if len(series) < 2:
+                return None, None
+            gaps_days = series.sort_index().index.to_series().diff().dt.days.dropna()
+            if gaps_days.empty:
+                return None, None
+            median_gap = gaps_days.median()
+            if median_gap <= 130:
+                return "quarterly", 4
+            elif median_gap <= 250:
+                return "semi-annual", 2
+            else:
+                return "annual", 1
+
+        # --- Try quarterly reporting first (most granular, most tickers) ---
+        quarterly = stock.quarterly_financials
+        q_row = find_revenue_row(quarterly)
+        rev_data = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
+
+        report_freq, window = classify_frequency(rev_data)
+
+        # Require enough periods for the detected cadence's TTM window; if not
+        # enough history at that cadence, fall back to annual financials.
+        if report_freq is None or len(rev_data) < window:
+            annual = stock.financials
+            a_row = find_revenue_row(annual)
+            annual_rev = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
+            if len(annual_rev) >= 1:
+                rev_data = annual_rev
+                report_freq = "annual"
+                window = 1
+            else:
+                report_freq, window = None, None
+
+        if report_freq is None or rev_data.empty:
+            return None, (
+                "Not enough financial history to compute revenue on any basis "
+                "(quarterly, semi-annual, or annual) for this ticker."
+            ), None
 
         df_rev = pd.DataFrame(rev_data).sort_index()
-        df_rev.columns = ["Total Revenue"]
-        df_rev["Revenue_TTM"] = df_rev["Total Revenue"].rolling(window=4).sum()
+        df_rev.columns = ["Revenue_Period"]
+        df_rev["Revenue_TTM"] = df_rev["Revenue_Period"].rolling(window=window).sum()
         df_rev = df_rev.dropna()
 
         if df_rev.empty:
-            return None, "Not enough quarters to compute a TTM revenue figure (need 4+)."
+            return None, (
+                f"Detected {report_freq} reporting but not enough periods to build a "
+                f"trailing-twelve-month figure (need {window}+)."
+            ), None
 
         df_daily = pd.DataFrame(history["Close"]).copy()
 
@@ -92,7 +133,7 @@ def get_valuation_data(ticker, years):
         else:
             fallback_shares = stock.info.get("sharesOutstanding")
             if not fallback_shares:
-                return None, "Could not retrieve share data to calculate market cap."
+                return None, "Could not retrieve share data to calculate market cap.", None, None
             df_daily["Shares"] = fallback_shares
 
         if df_daily["Shares"].isna().all():
@@ -119,20 +160,27 @@ def get_valuation_data(ticker, years):
         df_daily = df_daily.replace([np.inf, -np.inf], np.nan).dropna(subset=["PS_Ratio"])
 
         if df_daily.empty:
-            return None, "Could not compute a valid P/S history for this ticker."
+            return None, "Could not compute a valid P/S history for this ticker.", None
 
-        return df_daily, None
+        return df_daily, None, report_freq
     except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
+        return None, f"{type(e).__name__}: {e}", None
 
 
 if ticker_input:
     with st.spinner(f"Analyzing {ticker_input}..."):
-        df_data, error = get_valuation_data(ticker_input, lookback_years)
+        df_data, error, report_freq = get_valuation_data(ticker_input, lookback_years)
 
         if error:
             st.error(f"Error fetching {ticker_input}: {error}")
         elif df_data is not None and not df_data.empty:
+            if report_freq and report_freq != "quarterly":
+                st.info(
+                    f"ℹ️ {ticker_input} does not report quarterly. Falling back to "
+                    f"**{report_freq}** revenue figures to build the trailing-twelve-month "
+                    f"P/S ratio — expect a steppier (less smooth) revenue curve than for "
+                    f"quarterly reporters."
+                )
             # Calculations
             current_ps = df_data["PS_Ratio"].iloc[-1]
             mean_ps = df_data["PS_Ratio"].mean()
