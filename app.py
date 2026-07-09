@@ -189,10 +189,10 @@ if batch_data:
             elif "Value Zone" in str(val): return 'background-color: #065f46; color: white;'
             return 'background-color: #1e293b; color: #cbd5e1;'
 
-        st.dataframe(
-            matrix_df.style.applymap(style_discipline, subset=["Discipline Status Stance"]),
-            use_container_width=True
-        )
+       st.dataframe(
+    matrix_df.style.map(style_discipline, subset=["Discipline Status Stance"]),
+    use_container_width=True
+)
 
         # 7. Focus Target Segment Deep Dive Graphical Analysis Framework
         st.markdown("---")
