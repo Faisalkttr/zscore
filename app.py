@@ -19,6 +19,17 @@ st.sidebar.header("Parameters")
 lookback_years = st.sidebar.slider("Historical Lookback (Years)", 3, 10, 5)
 z_threshold = st.sidebar.number_input("Z-Score Danger Threshold", value=2.0, step=0.1)
 
+st.sidebar.header("Tactical Z-Score")
+rolling_window = st.sidebar.slider(
+    "Rolling Window (Trading Days)", min_value=60, max_value=504, value=252, step=21,
+    help="Window used for the bias-free, time-series z-score chart. 252 ≈ 1 trading year."
+)
+show_causal = st.sidebar.checkbox(
+    "Also show Expanding (Causal) Z-Score",
+    value=False,
+    help="Uses only data available up to each date — no lookahead bias, but noisy early in the history."
+)
+
 
 @st.cache_data(ttl=86400)
 def get_valuation_data(ticker, years):
@@ -136,6 +147,13 @@ if ticker_input:
                 upper_band = mean_ps + (z_threshold * std_ps)
                 lower_band = mean_ps - (z_threshold * std_ps)
 
+                st.caption(
+                    "**Structural Z-score** — a snapshot: today's P/S vs. the mean/std of the "
+                    "*entire* lookback window. Valid only as a current reading. It is NOT plotted "
+                    "as a historical line below, because doing so would let future data leak into "
+                    "the judgment of past dates (lookahead bias)."
+                )
+
                 # Metric Columns
                 col1, col2, col3, col4 = st.columns(4)
                 col1.metric("Current P/S", f"{current_ps:.2f}")
@@ -191,3 +209,84 @@ if ticker_input:
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
                 )
                 st.plotly_chart(fig, use_container_width=True)
+
+                # ---------------------------------------------------------------
+                # Tactical (rolling) and optional causal (expanding) z-scores.
+                # Both use only data available up to each date, so — unlike the
+                # full-period structural z-score above — they are safe to plot
+                # as a historical time series without lookahead bias.
+                # ---------------------------------------------------------------
+                st.markdown("---")
+                st.subheader("Tactical Z-Score (Rolling, Bias-Free Time Series)")
+                st.caption(
+                    f"Each point uses only the trailing {rolling_window} trading days of P/S "
+                    "history — no information from the future leaks into past readings, so this "
+                    "line is valid for spotting historical extremes, not just today's."
+                )
+
+                df_ts = df_data.copy()
+                roll_mean = df_ts["PS_Ratio"].rolling(rolling_window).mean()
+                roll_std = df_ts["PS_Ratio"].rolling(rolling_window).std()
+                df_ts["Z_tactical"] = (df_ts["PS_Ratio"] - roll_mean) / roll_std
+
+                if show_causal:
+                    # Expanding window: mean/std computed only from data up to and
+                    # including each date. min_periods avoids wild early-history noise.
+                    min_periods = max(30, rolling_window // 4)
+                    exp_mean = df_ts["PS_Ratio"].expanding(min_periods=min_periods).mean()
+                    exp_std = df_ts["PS_Ratio"].expanding(min_periods=min_periods).std()
+                    df_ts["Z_causal"] = (df_ts["PS_Ratio"] - exp_mean) / exp_std
+
+                df_ts = df_ts.replace([np.inf, -np.inf], np.nan)
+                df_ts_plot = df_ts.dropna(subset=["Z_tactical"])
+
+                if df_ts_plot.empty:
+                    st.warning(
+                        f"Not enough history to compute a {rolling_window}-day rolling z-score. "
+                        "Try a shorter window or a longer lookback."
+                    )
+                else:
+                    latest_tactical_z = df_ts_plot["Z_tactical"].iloc[-1]
+                    tcol1, tcol2 = st.columns(2)
+                    tcol1.metric("Current Tactical Z", f"{latest_tactical_z:.2f}")
+                    if show_causal and not df_ts["Z_causal"].dropna().empty:
+                        latest_causal_z = df_ts["Z_causal"].dropna().iloc[-1]
+                        tcol2.metric("Current Causal Z", f"{latest_causal_z:.2f}")
+
+                    fig2 = go.Figure()
+                    fig2.add_trace(go.Scatter(
+                        x=df_ts_plot.index, y=df_ts_plot["Z_tactical"],
+                        name=f"Tactical Z ({rolling_window}d rolling)",
+                        line=dict(color="cyan", width=2)
+                    ))
+
+                    if show_causal:
+                        df_causal_plot = df_ts.dropna(subset=["Z_causal"])
+                        if not df_causal_plot.empty:
+                            fig2.add_trace(go.Scatter(
+                                x=df_causal_plot.index, y=df_causal_plot["Z_causal"],
+                                name="Causal Z (expanding)",
+                                line=dict(color="orange", width=1.5, dash="dot")
+                            ))
+
+                    fig2.add_hline(y=z_threshold, line=dict(color="red", dash="dot"),
+                                    annotation_text=f"+{z_threshold}σ")
+                    fig2.add_hline(y=-z_threshold, line=dict(color="green", dash="dot"),
+                                    annotation_text=f"-{z_threshold}σ")
+                    fig2.add_hline(y=0, line=dict(color="gray", dash="dash"))
+
+                    fig2.update_layout(
+                        title=f"{ticker_input} Z-Score Time Series (Bias-Free)",
+                        xaxis_title="Date",
+                        yaxis_title="Z-Score",
+                        template="plotly_dark",
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+                    )
+                    st.plotly_chart(fig2, use_container_width=True)
+
+                    st.caption(
+                        "Interpretation: sustained readings above +σ or below -σ on this chart "
+                        "are genuine historical extremes relative to what was knowable at the "
+                        "time — unlike a chart of the full-period z-score, which would be smoothed "
+                        "out by data that didn't exist yet."
+                    )
