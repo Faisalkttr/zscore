@@ -1,3 +1,4 @@
+import math
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -162,11 +163,14 @@ if ticker_input:
 
                 if z_score >= z_threshold:
                     col4.error("⚠️ NEVER BUY")
+                    # Upper-tail percentage under a normal-distribution assumption.
+                    # Illustrative only — real P/S distributions are often right-skewed.
+                    upper_tail_pct = 50 * (1 - math.erf(z_threshold / math.sqrt(2)))
                     st.error(
                         f"**Discipline Alert:** {ticker_input} is trading at "
-                        f"**{z_score:.2f}σ** above its historical average. It sits in "
-                        f"the top {100 - 100 * (1 - 0.5 * (1 - np.math.erf(z_threshold / np.sqrt(2)))):.1f}% "
-                        f"tail of its valuation history."
+                        f"**{z_score:.2f}σ** above its historical average. Under a normal-distribution "
+                        f"assumption, that's roughly the top {upper_tail_pct:.1f}% tail of its valuation "
+                        f"history (illustrative, not exact)."
                     )
                 elif z_score <= -z_threshold:
                     col4.info("💎 Value Zone")
