@@ -42,7 +42,7 @@ def get_valuation_data(ticker, years):
         history = stock.history(period=f"{years}y", interval="1d")
 
         if history.empty:
-            return None, "No price history found for this ticker.", None
+            return None, "No price history found for this ticker.", None, None
 
         def find_revenue_row(fin_df):
             if fin_df is None or fin_df.empty:
@@ -94,7 +94,67 @@ def get_valuation_data(ticker, years):
             return None, (
                 "Not enough financial history to compute revenue on any basis "
                 "(quarterly, semi-annual, or annual) for this ticker."
-            ), None
+            ), None, None
+
+        # --- Currency mismatch check ---
+        # Foreign ADRs (e.g. TLK, an Indonesian ADR priced in USD) often report
+        # financials in the local reporting currency while the price series is
+        # in a different currency. Left unconverted, Market_Cap / Revenue comes
+        # out tiny and meaningless. Convert revenue into the price's currency
+        # using historical FX rates, aligned to each report date.
+        fx_note = None
+        try:
+            info = stock.info or {}
+        except Exception:
+            info = {}
+        financial_currency = info.get("financialCurrency")
+        price_currency = info.get("currency")
+
+        if financial_currency and price_currency and financial_currency != price_currency:
+            fx_symbol = f"{price_currency}{financial_currency}=X"
+            try:
+                fx_hist = yf.Ticker(fx_symbol).history(period=f"{years}y", interval="1d")["Close"]
+            except Exception:
+                fx_hist = pd.Series(dtype=float)
+
+            if fx_hist is not None and not fx_hist.empty:
+                fx_hist.index = pd.to_datetime(fx_hist.index)
+                if fx_hist.index.tz is not None:
+                    fx_hist.index = fx_hist.index.tz_localize(None)
+                fx_series = fx_hist.sort_index().rename("FX_Rate").to_frame()
+
+                rev_idx = pd.to_datetime(rev_data.index)
+                if rev_idx.tz is not None:
+                    rev_idx = rev_idx.tz_localize(None)
+                rev_df = rev_data.copy()
+                rev_df.index = rev_idx
+                rev_df = rev_df.sort_index().rename("Revenue_Raw").to_frame()
+
+                rev_df = pd.merge_asof(
+                    rev_df, fx_series, left_index=True, right_index=True, direction="backward"
+                )
+                rev_df["FX_Rate"] = rev_df["FX_Rate"].bfill()
+
+                if rev_df["FX_Rate"].isna().all():
+                    fx_note = (
+                        f"⚠️ Could not fetch an FX rate ({fx_symbol}) to reconcile "
+                        f"revenue ({financial_currency}) with price ({price_currency}). "
+                        f"Ratios below may be distorted by currency mismatch."
+                    )
+                else:
+                    # fx_symbol quotes financial_currency per 1 unit of price_currency,
+                    # so dividing converts revenue into price_currency.
+                    rev_data = rev_df["Revenue_Raw"] / rev_df["FX_Rate"]
+                    fx_note = (
+                        f"Converted revenue from {financial_currency} to {price_currency} "
+                        f"using historical {fx_symbol} rates."
+                    )
+            else:
+                fx_note = (
+                    f"⚠️ Revenue is reported in {financial_currency} but price is in "
+                    f"{price_currency}, and an FX rate ({fx_symbol}) could not be fetched. "
+                    f"Ratios below may be distorted by currency mismatch."
+                )
 
         df_rev = pd.DataFrame(rev_data).sort_index()
         df_rev.columns = ["Revenue_Period"]
@@ -105,7 +165,7 @@ def get_valuation_data(ticker, years):
             return None, (
                 f"Detected {report_freq} reporting but not enough periods to build a "
                 f"trailing-twelve-month figure (need {window}+)."
-            ), None
+            ), None, None
 
         df_daily = pd.DataFrame(history["Close"]).copy()
 
@@ -137,7 +197,7 @@ def get_valuation_data(ticker, years):
             df_daily["Shares"] = fallback_shares
 
         if df_daily["Shares"].isna().all():
-            return None, "Could not retrieve share data to calculate market cap."
+            return None, "Could not retrieve share data to calculate market cap.", None, None
 
         df_daily["Market_Cap"] = df_daily["Close"] * df_daily["Shares"]
 
@@ -160,16 +220,16 @@ def get_valuation_data(ticker, years):
         df_daily = df_daily.replace([np.inf, -np.inf], np.nan).dropna(subset=["PS_Ratio"])
 
         if df_daily.empty:
-            return None, "Could not compute a valid P/S history for this ticker.", None
+            return None, "Could not compute a valid P/S history for this ticker.", None, None
 
-        return df_daily, None, report_freq
+        return df_daily, None, report_freq, fx_note
     except Exception as e:
-        return None, f"{type(e).__name__}: {e}", None
+        return None, f"{type(e).__name__}: {e}", None, None
 
 
 if ticker_input:
     with st.spinner(f"Analyzing {ticker_input}..."):
-        df_data, error, report_freq = get_valuation_data(ticker_input, lookback_years)
+        df_data, error, report_freq, fx_note = get_valuation_data(ticker_input, lookback_years)
 
         if error:
             st.error(f"Error fetching {ticker_input}: {error}")
@@ -181,6 +241,11 @@ if ticker_input:
                     f"P/S ratio — expect a steppier (less smooth) revenue curve than for "
                     f"quarterly reporters."
                 )
+            if fx_note:
+                if fx_note.startswith("⚠️"):
+                    st.warning(fx_note)
+                else:
+                    st.info(f"💱 {fx_note}")
             # Calculations
             current_ps = df_data["PS_Ratio"].iloc[-1]
             mean_ps = df_data["PS_Ratio"].mean()
@@ -205,8 +270,15 @@ if ticker_input:
 
                 # Metric Columns
                 col1, col2, col3, col4 = st.columns(4)
-                col1.metric("Current P/S", f"{current_ps:.2f}")
-                col2.metric("Historical Mean", f"{mean_ps:.2f}")
+                def fmt_ratio(x):
+                    # Adaptive precision: values that would round to 0.00 at 2dp
+                    # still get shown meaningfully, rather than looking like zero.
+                    if x == 0:
+                        return "0.00"
+                    return f"{x:.2f}" if abs(x) >= 0.01 else f"{x:.6f}"
+
+                col1.metric("Current P/S", fmt_ratio(current_ps))
+                col2.metric("Historical Mean", fmt_ratio(mean_ps))
                 col3.metric("Z-Score", f"{z_score:.2f}")
 
                 if z_score >= z_threshold:
