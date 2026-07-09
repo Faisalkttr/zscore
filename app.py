@@ -70,56 +70,12 @@ def get_valuation_data(ticker, years):
             else:
                 return "annual", 1
 
-        # --- Build TTM candidates from BOTH quarterly and annual data, then
-        # pick whichever gives the EARLIEST starting date. Yahoo's free data
-        # typically caps quarterly_financials at ~4-5 trailing quarters
-        # regardless of the ticker's real history — with a window=4 rolling
-        # sum, that can collapse to a single valid TTM point (dated at the
-        # most recent quarter), leaving almost no historical coverage even
-        # for well-covered US tickers. Annual filings usually reach further
-        # back, so comparing actual coverage (not just row count) avoids
-        # silently picking the source that gives you the least history.
-        candidates = []  # list of (report_freq, window, df_rev)
-
-        quarterly = stock.quarterly_financials
-        q_row = find_revenue_row(quarterly)
-        rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
-        q_freq, q_window = classify_frequency(rev_q)
-        if q_freq and len(rev_q) >= q_window:
-            df_rev_q = pd.DataFrame(rev_q).sort_index()
-            df_rev_q.columns = ["Revenue_Period"]
-            df_rev_q["Revenue_TTM"] = df_rev_q["Revenue_Period"].rolling(window=q_window).sum()
-            df_rev_q = df_rev_q.dropna()
-            if not df_rev_q.empty:
-                candidates.append((q_freq, q_window, df_rev_q))
-
-        annual = stock.financials
-        a_row = find_revenue_row(annual)
-        rev_a = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
-        if len(rev_a) >= 1:
-            df_rev_a = pd.DataFrame(rev_a).sort_index()
-            df_rev_a.columns = ["Revenue_Period"]
-            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]  # already annual
-            df_rev_a = df_rev_a.dropna()
-            if not df_rev_a.empty:
-                candidates.append(("annual", 1, df_rev_a))
-
-        if not candidates:
-            return None, (
-                "Not enough financial history to compute revenue on any basis "
-                "(quarterly, semi-annual, or annual) for this ticker."
-            ), None, None
-
-        # Pick the candidate with the earliest starting date -> most coverage.
-        report_freq, window, df_rev_raw = min(candidates, key=lambda c: c[2].index.min())
-        rev_data = df_rev_raw["Revenue_Period"]  # re-derive raw (pre-conversion) series
-
-        # --- Currency mismatch check ---
+        # --- Currency mismatch check (applied to RAW filing-level revenue,
+        # before rolling into TTM, and to both quarterly and annual series) ---
         # Foreign ADRs (e.g. TLK, an Indonesian ADR priced in USD) often report
         # financials in the local reporting currency while the price series is
         # in a different currency. Left unconverted, Market_Cap / Revenue comes
-        # out tiny and meaningless. Convert revenue into the price's currency
-        # using historical FX rates, aligned to each report date.
+        # out tiny and meaningless.
         fx_note = None
         try:
             info = stock.info or {}
@@ -128,6 +84,7 @@ def get_valuation_data(ticker, years):
         financial_currency = info.get("financialCurrency")
         price_currency = info.get("currency")
 
+        fx_series = None
         if financial_currency and price_currency and financial_currency != price_currency:
             fx_symbol = f"{price_currency}{financial_currency}=X"
             try:
@@ -140,33 +97,10 @@ def get_valuation_data(ticker, years):
                 if fx_hist.index.tz is not None:
                     fx_hist.index = fx_hist.index.tz_localize(None)
                 fx_series = fx_hist.sort_index().rename("FX_Rate").to_frame()
-
-                rev_idx = pd.to_datetime(rev_data.index)
-                if rev_idx.tz is not None:
-                    rev_idx = rev_idx.tz_localize(None)
-                rev_df = rev_data.copy()
-                rev_df.index = rev_idx
-                rev_df = rev_df.sort_index().rename("Revenue_Raw").to_frame()
-
-                rev_df = pd.merge_asof(
-                    rev_df, fx_series, left_index=True, right_index=True, direction="backward"
+                fx_note = (
+                    f"Converted revenue from {financial_currency} to {price_currency} "
+                    f"using historical {fx_symbol} rates."
                 )
-                rev_df["FX_Rate"] = rev_df["FX_Rate"].bfill()
-
-                if rev_df["FX_Rate"].isna().all():
-                    fx_note = (
-                        f"⚠️ Could not fetch an FX rate ({fx_symbol}) to reconcile "
-                        f"revenue ({financial_currency}) with price ({price_currency}). "
-                        f"Ratios below may be distorted by currency mismatch."
-                    )
-                else:
-                    # fx_symbol quotes financial_currency per 1 unit of price_currency,
-                    # so dividing converts revenue into price_currency.
-                    rev_data = rev_df["Revenue_Raw"] / rev_df["FX_Rate"]
-                    fx_note = (
-                        f"Converted revenue from {financial_currency} to {price_currency} "
-                        f"using historical {fx_symbol} rates."
-                    )
             else:
                 fx_note = (
                     f"⚠️ Revenue is reported in {financial_currency} but price is in "
@@ -174,9 +108,80 @@ def get_valuation_data(ticker, years):
                     f"Ratios below may be distorted by currency mismatch."
                 )
 
-        df_rev = pd.DataFrame(rev_data).sort_index()
-        df_rev.columns = ["Revenue_Period"]
-        df_rev["Revenue_TTM"] = df_rev["Revenue_Period"].rolling(window=window).sum()
+        def apply_fx(series):
+            if fx_series is None or series.empty:
+                return series
+            idx = pd.to_datetime(series.index)
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            df_ = series.copy()
+            df_.index = idx
+            df_ = df_.sort_index().rename("Revenue_Raw").to_frame()
+            df_ = pd.merge_asof(df_, fx_series, left_index=True, right_index=True, direction="backward")
+            df_["FX_Rate"] = df_["FX_Rate"].bfill()
+            if df_["FX_Rate"].isna().all():
+                return series  # leave unconverted, fx_note already flags this
+            return df_["Revenue_Raw"] / df_["FX_Rate"]
+
+        # --- Build TTM candidates from BOTH quarterly and annual data. Yahoo's
+        # free data typically caps quarterly_financials at ~4-5 trailing
+        # quarters regardless of the ticker's real history, so quarterly alone
+        # often can't reach far back. Rather than pick ONE source (which either
+        # loses history or loses granularity), splice them: use annual data to
+        # extend coverage further back in time, and quarterly data — where
+        # available — for finer resolution in the recent period.
+        quarterly = stock.quarterly_financials
+        q_row = find_revenue_row(quarterly)
+        rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
+        rev_q = apply_fx(rev_q)
+        q_freq, q_window = classify_frequency(rev_q)
+
+        df_rev_q = pd.DataFrame()
+        if q_freq and len(rev_q) >= q_window:
+            df_rev_q = pd.DataFrame(rev_q).sort_index()
+            df_rev_q.columns = ["Revenue_Period"]
+            df_rev_q["Revenue_TTM"] = df_rev_q["Revenue_Period"].rolling(window=q_window).sum()
+            df_rev_q = df_rev_q.dropna()
+
+        annual = stock.financials
+        a_row = find_revenue_row(annual)
+        rev_a = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
+        rev_a = apply_fx(rev_a)
+
+        df_rev_a = pd.DataFrame()
+        if len(rev_a) >= 1:
+            df_rev_a = pd.DataFrame(rev_a).sort_index()
+            df_rev_a.columns = ["Revenue_Period"]
+            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]  # already annual
+            df_rev_a = df_rev_a.dropna()
+
+        if df_rev_q.empty and df_rev_a.empty:
+            return None, (
+                "Not enough financial history to compute revenue on any basis "
+                "(quarterly, semi-annual, or annual) for this ticker."
+            ), None, None
+        elif not df_rev_q.empty and not df_rev_a.empty:
+            # Splice: annual history strictly before quarterly data begins,
+            # then quarterly (finer) data from that point forward.
+            q_start = df_rev_q.index.min()
+            older_annual = df_rev_a[df_rev_a.index < q_start]
+            if not older_annual.empty:
+                df_rev = pd.concat([older_annual[["Revenue_TTM"]], df_rev_q[["Revenue_TTM"]]]).sort_index()
+                report_freq = f"{q_freq} (extended with annual history pre-{q_start.date()})"
+                window = q_window
+            else:
+                df_rev = df_rev_q[["Revenue_TTM"]]
+                report_freq = q_freq
+                window = q_window
+        elif not df_rev_q.empty:
+            df_rev = df_rev_q[["Revenue_TTM"]]
+            report_freq = q_freq
+            window = q_window
+        else:
+            df_rev = df_rev_a[["Revenue_TTM"]]
+            report_freq = "annual"
+            window = 1
+
         df_rev = df_rev.dropna()
 
         if df_rev.empty:
@@ -253,12 +258,22 @@ if ticker_input:
             st.error(f"Error fetching {ticker_input}: {error}")
         elif df_data is not None and not df_data.empty:
             if report_freq and report_freq != "quarterly":
-                st.info(
-                    f"ℹ️ {ticker_input} does not report quarterly. Falling back to "
-                    f"**{report_freq}** revenue figures to build the trailing-twelve-month "
-                    f"P/S ratio — expect a steppier (less smooth) revenue curve than for "
-                    f"quarterly reporters."
-                )
+                if report_freq.startswith("quarterly ") or report_freq.startswith("semi-annual "):
+                    # Blended: quarterly/semi-annual reporter, extended further
+                    # back in time with annual data for the earlier years.
+                    st.info(
+                        f"ℹ️ {ticker_input} reports {report_freq.split(' ')[0]}, but Yahoo's "
+                        f"free data only exposes recent quarters directly. Extended the earlier "
+                        f"history using annual figures: **{report_freq}**. Expect a step in "
+                        f"granularity where the two sources meet."
+                    )
+                else:
+                    st.info(
+                        f"ℹ️ {ticker_input} does not report quarterly. Falling back to "
+                        f"**{report_freq}** revenue figures to build the trailing-twelve-month "
+                        f"P/S ratio — expect a steppier (less smooth) revenue curve than for "
+                        f"quarterly reporters."
+                    )
             if fx_note:
                 if fx_note.startswith("⚠️"):
                     st.warning(fx_note)
@@ -404,9 +419,15 @@ if ticker_input:
                     latest_tactical_z = df_ts_plot["Z_tactical"].iloc[-1]
                     tcol1, tcol2 = st.columns(2)
                     tcol1.metric("Current Tactical Z", f"{latest_tactical_z:.2f}")
-                    if show_causal and not df_ts["Z_causal"].dropna().empty:
-                        latest_causal_z = df_ts["Z_causal"].dropna().iloc[-1]
-                        tcol2.metric("Current Causal Z", f"{latest_causal_z:.2f}")
+                    if show_causal:
+                        tcol2.caption(
+                            "Note: a single 'current' Causal Z value is always "
+                            "mathematically identical to Structural Z above — the "
+                            "expanding window at the most recent date covers the "
+                            "same full dataset that Structural Z uses. Causal Z is "
+                            "only informative as the historical *line* below, showing "
+                            "how the expanding assessment evolved earlier in time."
+                        )
 
                     fig2 = go.Figure()
                     fig2.add_trace(go.Scatter(
