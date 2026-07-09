@@ -70,31 +70,49 @@ def get_valuation_data(ticker, years):
             else:
                 return "annual", 1
 
-        # --- Try quarterly reporting first (most granular, most tickers) ---
+        # --- Build TTM candidates from BOTH quarterly and annual data, then
+        # pick whichever gives the EARLIEST starting date. Yahoo's free data
+        # typically caps quarterly_financials at ~4-5 trailing quarters
+        # regardless of the ticker's real history — with a window=4 rolling
+        # sum, that can collapse to a single valid TTM point (dated at the
+        # most recent quarter), leaving almost no historical coverage even
+        # for well-covered US tickers. Annual filings usually reach further
+        # back, so comparing actual coverage (not just row count) avoids
+        # silently picking the source that gives you the least history.
+        candidates = []  # list of (report_freq, window, df_rev)
+
         quarterly = stock.quarterly_financials
         q_row = find_revenue_row(quarterly)
-        rev_data = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
+        rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
+        q_freq, q_window = classify_frequency(rev_q)
+        if q_freq and len(rev_q) >= q_window:
+            df_rev_q = pd.DataFrame(rev_q).sort_index()
+            df_rev_q.columns = ["Revenue_Period"]
+            df_rev_q["Revenue_TTM"] = df_rev_q["Revenue_Period"].rolling(window=q_window).sum()
+            df_rev_q = df_rev_q.dropna()
+            if not df_rev_q.empty:
+                candidates.append((q_freq, q_window, df_rev_q))
 
-        report_freq, window = classify_frequency(rev_data)
+        annual = stock.financials
+        a_row = find_revenue_row(annual)
+        rev_a = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
+        if len(rev_a) >= 1:
+            df_rev_a = pd.DataFrame(rev_a).sort_index()
+            df_rev_a.columns = ["Revenue_Period"]
+            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]  # already annual
+            df_rev_a = df_rev_a.dropna()
+            if not df_rev_a.empty:
+                candidates.append(("annual", 1, df_rev_a))
 
-        # Require enough periods for the detected cadence's TTM window; if not
-        # enough history at that cadence, fall back to annual financials.
-        if report_freq is None or len(rev_data) < window:
-            annual = stock.financials
-            a_row = find_revenue_row(annual)
-            annual_rev = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
-            if len(annual_rev) >= 1:
-                rev_data = annual_rev
-                report_freq = "annual"
-                window = 1
-            else:
-                report_freq, window = None, None
-
-        if report_freq is None or rev_data.empty:
+        if not candidates:
             return None, (
                 "Not enough financial history to compute revenue on any basis "
                 "(quarterly, semi-annual, or annual) for this ticker."
             ), None, None
+
+        # Pick the candidate with the earliest starting date -> most coverage.
+        report_freq, window, df_rev_raw = min(candidates, key=lambda c: c[2].index.min())
+        rev_data = df_rev_raw["Revenue_Period"]  # re-derive raw (pre-conversion) series
 
         # --- Currency mismatch check ---
         # Foreign ADRs (e.g. TLK, an Indonesian ADR priced in USD) often report
@@ -247,6 +265,10 @@ if ticker_input:
                 else:
                     st.info(f"💱 {fx_note}")
             # Calculations
+            st.caption(
+                f"📊 {len(df_data)} valid daily data point(s) found for {ticker_input} after "
+                f"aligning price, share count, and revenue history."
+            )
             current_ps = df_data["PS_Ratio"].iloc[-1]
             mean_ps = df_data["PS_Ratio"].mean()
             std_ps = df_data["PS_Ratio"].std()
@@ -365,9 +387,18 @@ if ticker_input:
                 df_ts_plot = df_ts.dropna(subset=["Z_tactical"])
 
                 if df_ts_plot.empty:
+                    available_rows = len(df_ts)
+                    suggested_window = max(20, (available_rows // 21) * 21) if available_rows > 20 else available_rows
                     st.warning(
-                        f"Not enough history to compute a {rolling_window}-day rolling z-score. "
-                        "Try a shorter window or a longer lookback."
+                        f"⚠️ Not enough usable P/S history to compute a {rolling_window}-day "
+                        f"rolling z-score. You have **{available_rows} valid daily data point(s)** "
+                        f"for {ticker_input} (after aligning price, shares, and revenue), which is "
+                        f"fewer than the {rolling_window}-day window requires.\n\n"
+                        f"This is usually because {ticker_input} reports revenue "
+                        f"{'on a ' + report_freq + ' basis' if report_freq else 'infrequently'}, "
+                        f"and/or the FX history used to convert currencies doesn't reach as far "
+                        f"back as the price history — both shrink the usable overlap. "
+                        f"Try a window of **{suggested_window} days or less** in the sidebar."
                     )
                 else:
                     latest_tactical_z = df_ts_plot["Z_tactical"].iloc[-1]
