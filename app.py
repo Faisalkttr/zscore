@@ -44,7 +44,7 @@ rolling_window = st.sidebar.slider("Rolling Window (Trading Days)", 60, 504, 252
 st.sidebar.markdown("---")
 custom_ticker = st.sidebar.text_input("Deep Dive Single Ticker Focus:", value="").upper().strip()
 
-# 4. Core Quantitative Core Logic Framework (Single Ticker Execution)
+# 4. Fully Synchronized Core Quantitative Logic Framework (Matching Single-Ticker Splice Logic)
 def get_single_ticker_valuation(ticker, years):
     try:
         stock = yf.Ticker(ticker)
@@ -65,14 +65,19 @@ def get_single_ticker_valuation(ticker, years):
                 if candidate in fin_df.index: return candidate
             return None
 
-        # Base TTM Revenue Aggregation Engine
-        quarterly = stock.quarterly_financials
-        q_row = find_revenue_row(quarterly)
-        rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
-        
-        # Simple local fallback alignment engine 
+        def classify_frequency(series):
+            if len(series) < 2: return None, None
+            gaps_days = series.sort_index().index.to_series().diff().dt.days.dropna()
+            if gaps_days.empty: return None, None
+            median_gap = gaps_days.median()
+            if median_gap <= 130: return "quarterly", 4
+            elif median_gap <= 250: return "semi-annual", 2
+            else: return "annual", 1
+
+        # Multi-currency translation isolation step
         financial_currency = info.get("financialCurrency")
         price_currency = info.get("currency")
+        fx_series = None
         
         if financial_currency and price_currency and financial_currency != price_currency:
             fx_symbol = f"{price_currency}{financial_currency}=X"
@@ -80,26 +85,63 @@ def get_single_ticker_valuation(ticker, years):
                 fx_hist = yf.Ticker(fx_symbol).history(period=f"{years}y", interval="1d")["Close"]
                 if not fx_hist.empty:
                     fx_hist.index = pd.to_datetime(fx_hist.index).tz_localize(None)
-                    rev_q.index = pd.to_datetime(rev_q.index).tz_localize(None)
-                    rev_q = rev_q / fx_hist.reindex(rev_q.index, method='pad')
+                    fx_series = fx_hist.sort_index().rename("FX_Rate").to_frame()
             except Exception:
                 pass
 
-        if not rev_q.empty and len(rev_q) >= 4:
-            df_rev = pd.DataFrame(rev_q).sort_index()
-            df_rev.columns = ["Revenue_Period"]
-            df_rev["Revenue_TTM"] = df_rev["Revenue_Period"].rolling(window=4).sum()
+        def apply_fx(series):
+            if fx_series is None or series.empty: return series
+            idx = pd.to_datetime(series.index).tz_localize(None)
+            df_ = series.copy()
+            df_.index = idx
+            df_ = df_.sort_index().rename("Revenue_Raw").to_frame()
+            df_ = pd.merge_asof(df_, fx_series, left_index=True, right_index=True, direction="backward")
+            df_["FX_Rate"] = df_["FX_Rate"].bfill()
+            if df_["FX_Rate"].isna().all(): return series
+            return df_["Revenue_Raw"] / df_["FX_Rate"]
+
+        # Build TTM Revenue Splicing Framework (Identical to main engine)
+        quarterly = stock.quarterly_financials
+        q_row = find_revenue_row(quarterly)
+        rev_q = quarterly.loc[q_row].dropna() if q_row else pd.Series(dtype=float)
+        rev_q = apply_fx(rev_q)
+        q_freq, q_window = classify_frequency(rev_q)
+
+        df_rev_q = pd.DataFrame()
+        if q_freq and len(rev_q) >= q_window:
+            df_rev_q = pd.DataFrame(rev_q).sort_index()
+            df_rev_q.columns = ["Revenue_Period"]
+            df_rev_q["Revenue_TTM"] = df_rev_q["Revenue_Period"].rolling(window=q_window).sum()
+            df_rev_q = df_rev_q.dropna()
+
+        annual = stock.financials
+        a_row = find_revenue_row(annual)
+        rev_a = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
+        rev_a = apply_fx(rev_a)
+
+        df_rev_a = pd.DataFrame()
+        if len(rev_a) >= 1:
+            df_rev_a = pd.DataFrame(rev_a).sort_index()
+            df_rev_a.columns = ["Revenue_Period"]
+            df_rev_a["Revenue_TTM"] = df_rev_a["Revenue_Period"]
+            df_rev_a = df_rev_a.dropna()
+
+        # Hybrid data splice assignment logic
+        if df_rev_q.empty and df_rev_a.empty:
+            return None, "No revenue data found."
+        elif not df_rev_q.empty and not df_rev_a.empty:
+            q_start = df_rev_q.index.min()
+            older_annual = df_rev_a[df_rev_a.index < q_start]
+            if not older_annual.empty:
+                df_rev = pd.concat([older_annual[["Revenue_TTM"]], df_rev_q[["Revenue_TTM"]]]).sort_index()
+            else:
+                df_rev = df_rev_q[["Revenue_TTM"]]
+        elif not df_rev_q.empty:
+            df_rev = df_rev_q[["Revenue_TTM"]]
         else:
-            annual = stock.financials
-            a_row = find_revenue_row(annual)
-            rev_a = annual.loc[a_row].dropna() if a_row else pd.Series(dtype=float)
-            df_rev = pd.DataFrame(rev_a).sort_index()
-            df_rev.columns = ["Revenue_TTM"]
+            df_rev = df_rev_a[["Revenue_TTM"]]
 
         df_rev = df_rev.dropna()
-        if df_rev.empty:
-            return None, "Insufficient accounting metadata history."
-
         df_daily = pd.DataFrame(history["Close"]).copy()
         df_daily.index = pd.to_datetime(df_daily.index).tz_localize(None)
 
@@ -114,10 +156,10 @@ def get_single_ticker_valuation(ticker, years):
             df_daily["Shares"] = fallback_shares
 
         df_daily["Market_Cap"] = df_daily["Close"] * df_daily["Shares"]
-        doc_rev_sorted = df_rev[["Revenue_TTM"]].sort_index()
-        doc_rev_sorted.index = pd.to_datetime(doc_rev_sorted.index).tz_localize(None)
+        df_rev_sorted = df_rev[["Revenue_TTM"]].sort_index()
+        df_rev_sorted.index = pd.to_datetime(df_rev_sorted.index).tz_localize(None)
 
-        df_daily = pd.merge_asof(df_daily.sort_index(), doc_rev_sorted, left_index=True, right_index=True, direction="backward")
+        df_daily = pd.merge_asof(df_daily.sort_index(), df_rev_sorted, left_index=True, right_index=True, direction="backward")
         df_daily["PS_Ratio"] = df_daily["Market_Cap"] / df_daily["Revenue_TTM"]
         df_daily = df_daily.replace([np.inf, -np.inf], np.nan).dropna(subset=["PS_Ratio"])
 
